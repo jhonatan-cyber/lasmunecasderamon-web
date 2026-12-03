@@ -1,0 +1,81 @@
+name: Build and deploy to VPS
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        run: npm install --global pnpm@10.30.3
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check project
+        run: pnpm check
+
+      - name: Build static site
+        run: pnpm build
+
+      - name: Deploy dist to VPS
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          VPS_PORT: ${{ vars.VPS_PORT }}
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          for name in VPS_HOST VPS_USER VPS_PORT VPS_SSH_PRIVATE_KEY VPS_KNOWN_HOSTS; do
+            if [[ -z "${!name}" ]]; then
+              printf 'Required GitHub variable or secret is missing: %s\n' "$name" >&2
+              exit 1
+            fi
+          done
+
+          if [[ ! "$VPS_PORT" =~ ^[0-9]+$ ]]; then
+            printf 'VPS_PORT must be a numeric SSH port.\n' >&2
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/ssh"
+          chmod 700 "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/ssh/known_hosts"
+          chmod 600 "$RUNNER_TEMP/ssh/known_hosts"
+
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" | ssh-add -
+
+          ssh_options=(-p "$VPS_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts")
+          deploy_root=/var/www/lasmunecasderamon-web
+          release_path="$deploy_root/releases/$GITHUB_SHA"
+
+          ssh "${ssh_options[@]}" "$VPS_USER@$VPS_HOST" "mkdir -p '$deploy_root/releases'"
+          rsync -az --delete -e "ssh ${ssh_options[*]}" dist/client/ "$VPS_USER@$VPS_HOST:$release_path/"
+          ssh "${ssh_options[@]}" "$VPS_USER@$VPS_HOST" "ln -sfn '$release_path' '$deploy_root/current.next' && mv -Tf '$deploy_root/current.next' '$deploy_root/current'"
